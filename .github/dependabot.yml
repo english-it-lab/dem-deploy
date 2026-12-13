@@ -18,5 +18,9 @@ updates:
     groups:
       playwright:
         patterns: ["*"]
+    ignore:
+      # Types must match the Node major in e2e/.nvmrc; bump both together by hand.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: test
