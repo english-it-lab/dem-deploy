@@ -1,0 +1,69 @@
+name: Bump service version
+
+# dem-backend / dem-frontend send a repository_dispatch after each release. This workflow pins the
+# new version in compose.yaml and opens (or updates) a PR per service. The PR runs e2e; merging it
+# is the decision to ship, and release.yml takes it from there.
+on:
+  repository_dispatch:
+    types: [service-released]
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Service
+        type: choice
+        options: [backend, frontend]
+        required: true
+      version:
+        description: Released version, e.g. 0.2.0
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    name: Pin ${{ github.event.client_payload.service || inputs.service }} ${{ github.event.client_payload.version || inputs.version }}
+    runs-on: ubuntu-latest
+    # Needed only when DEPLOY_BOT_TOKEN is missing and the PR falls back to GITHUB_TOKEN.
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: bump-${{ github.event.client_payload.service || inputs.service }}
+      cancel-in-progress: false
+    env:
+      SERVICE: ${{ github.event.client_payload.service || inputs.service }}
+      VERSION: ${{ github.event.client_payload.version || inputs.version }}
+      RELEASE_URL: ${{ github.event.client_payload.release_url }}
+      HAS_BOT_TOKEN: ${{ secrets.DEPLOY_BOT_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Validates both values before they are used anywhere else.
+      - name: Pin the version in compose.yaml
+        run: bash scripts/bump-version.sh "$SERVICE" "$VERSION"
+
+      - name: Pull request body
+        run: |
+          {
+            echo "Pins \`dem-$SERVICE\` to \`$VERSION\` in \`compose.yaml\`."
+            echo
+            if [ -n "$RELEASE_URL" ]; then echo "Release notes: $RELEASE_URL"; echo; fi
+            echo "E2E runs on this PR. Merging it releases a new product version and deploys it"
+            echo "to staging, then to production after approval."
+          } > "$RUNNER_TEMP/body.md"
+          if [ "$HAS_BOT_TOKEN" != "true" ]; then
+            echo "::warning::DEPLOY_BOT_TOKEN is not set: a PR opened with GITHUB_TOKEN does not trigger E2E. Close and reopen it to run the checks."
+          fi
+
+      - name: Open or update the pull request
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ secrets.DEPLOY_BOT_TOKEN || github.token }}
+          branch: bump/${{ env.SERVICE }}
+          delete-branch: true
+          commit-message: "chore(release): pin ${{ env.SERVICE }} ${{ env.VERSION }}"
+          title: "chore(release): pin ${{ env.SERVICE }} ${{ env.VERSION }}"
+          body-path: ${{ runner.temp }}/body.md
+          add-paths: compose.yaml

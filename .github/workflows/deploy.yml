@@ -1,0 +1,126 @@
+name: Deploy
+
+# Rolls a product release out to one environment over SSH with docker compose.
+# Called by release.yml; run it by hand to redeploy or to roll back to an older release tag.
+#
+# Per environment (Settings -> Environments -> staging / production):
+#   variables  DEPLOY_HOST, DEPLOY_KNOWN_HOSTS, optional DEPLOY_USER (deploy), DEPLOY_PORT (22),
+#              DEPLOY_PATH (/opt/dem), PUBLIC_URL (enables the smoke test)
+#   secrets    DEPLOY_SSH_KEY (private key), ENV_FILE (contents of .env, see .env.example)
+# An environment without DEPLOY_HOST is skipped with a notice, so the pipeline works before
+# servers exist.
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      ref:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment
+        type: choice
+        options: [staging, production]
+        required: true
+      ref:
+        description: Product release tag, e.g. v2026.12.13.1
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.ref }} to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.PUBLIC_URL }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      TARGET_ENV: ${{ inputs.environment }}
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER || 'deploy' }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/dem' }}
+      PUBLIC_URL: ${{ vars.PUBLIC_URL }}
+    steps:
+      - name: Check that the environment is configured
+        id: config
+        run: |
+          if [ -z "$DEPLOY_HOST" ]; then
+            echo "::notice::Environment $TARGET_ENV has no DEPLOY_HOST variable, skipping the deploy."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.config.outputs.enabled == 'true'
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Every service is pinned to a release version
+        if: steps.config.outputs.enabled == 'true'
+        run: bash scripts/versions.sh --strict
+
+      - name: Set up SSH
+        if: steps.config.outputs.enabled == 'true'
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$SSH_KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
+            echo "::error::DEPLOY_SSH_KEY secret and DEPLOY_KNOWN_HOSTS variable are required for $TARGET_ENV"
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          # tr strips the carriage returns a value pasted on Windows may carry.
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          {
+            echo "Host target"
+            echo "  HostName $DEPLOY_HOST"
+            echo "  Port $DEPLOY_PORT"
+            echo "  User $DEPLOY_USER"
+            echo "  IdentityFile ~/.ssh/id_deploy"
+            echo "  IdentitiesOnly yes"
+            echo "  StrictHostKeyChecking yes"
+          } > ~/.ssh/config
+
+      - name: Upload compose.yaml and .env
+        if: steps.config.outputs.enabled == 'true'
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+        run: |
+          if [ -z "$ENV_FILE" ]; then
+            echo "::error::ENV_FILE secret is required for $TARGET_ENV"
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$ENV_FILE" | tr -d '\r' > .env.deploy
+          ssh target "mkdir -p '$DEPLOY_PATH'"
+          scp -q compose.yaml "target:$DEPLOY_PATH/compose.yaml"
+          scp -q .env.deploy "target:$DEPLOY_PATH/.env"
+          rm -f .env.deploy
+
+      - name: Roll out
+        if: steps.config.outputs.enabled == 'true'
+        run: |
+          ssh target "cd '$DEPLOY_PATH' \
+            && docker compose pull --quiet \
+            && docker compose up --detach --wait --wait-timeout 300 --remove-orphans \
+            && docker image prune --force"
+
+      - name: Smoke test
+        if: steps.config.outputs.enabled == 'true' && env.PUBLIC_URL != ''
+        run: |
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors -o /dev/null "$PUBLIC_URL/"
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors -o /dev/null "$PUBLIC_URL/api/v1/events/"

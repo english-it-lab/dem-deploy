@@ -1,0 +1,2 @@
+# Shell scripts and YAML run on Linux runners and servers: keep LF even on Windows checkouts.
+* text=auto eol=lf

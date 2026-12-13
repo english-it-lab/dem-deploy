@@ -1,0 +1,81 @@
+name: E2E
+
+# Starts the whole stack from compose.yaml exactly as it would be deployed (the pinned images,
+# a real PostgreSQL, migrations on start) and runs the Playwright smoke tests against it.
+# Runs on every PR (a version bump included) and before every product release.
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  e2e:
+    name: Stack smoke tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Versions under test
+        run: |
+          {
+            echo "### Versions under test"
+            echo
+            echo "| Service | Tag |"
+            echo "| --- | --- |"
+            bash scripts/versions.sh | while read -r service tag _; do echo "| $service | \`$tag\` |"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Private GHCR packages must grant this repository read access
+      # (package settings -> Manage Actions access).
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Start the stack
+        run: |
+          cp .env.example .env
+          docker compose up --detach --wait --wait-timeout 300
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: e2e/.nvmrc
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: Install Playwright
+        working-directory: e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run smoke tests
+        working-directory: e2e
+        env:
+          BASE_URL: http://localhost:8080
+        run: npx playwright test
+
+      - name: Container logs
+        if: failure()
+        run: |
+          docker compose ps --all
+          docker compose logs --no-color
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: playwright-report-${{ github.run_attempt }}
+          path: e2e/playwright-report
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down --volumes

@@ -1,0 +1,94 @@
+name: Release & deploy
+
+# A merge that changes compose.yaml is a new product version:
+#   pinned versions check -> e2e -> product release vYYYY.MM.DD.N -> staging -> production.
+# Production waits for the reviewers configured in the "production" environment.
+on:
+  push:
+    branches: [main]
+    paths: [compose.yaml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-deploy
+  cancel-in-progress: false
+
+jobs:
+  pinned:
+    name: Pinned versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Every service is pinned to a release version
+        run: bash scripts/versions.sh --strict
+
+  e2e:
+    name: E2E
+    needs: [pinned]
+    uses: ./.github/workflows/e2e.yml
+    permissions:
+      contents: read
+      packages: read
+
+  release:
+    name: Product release
+    needs: [e2e]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Next CalVer tag
+        id: tag
+        run: |
+          prefix="v$(date -u +%Y.%m.%d)"
+          count=$(git ls-remote --tags origin "refs/tags/${prefix}.*" | wc -l)
+          echo "tag=${prefix}.$((count + 1))" >> "$GITHUB_OUTPUT"
+
+      - name: Release notes
+        run: |
+          {
+            echo "## Состав версии"
+            echo
+            echo "| Компонент | Версия | Образ |"
+            echo "| --- | --- | --- |"
+            bash scripts/versions.sh --strict | while read -r service tag image; do
+              owner="${image#ghcr.io/}"
+              owner="${owner%%/*}"
+              echo "| $service | [$tag]($GITHUB_SERVER_URL/$owner/dem-$service/releases/tag/v$tag) | \`$image:$tag\` |"
+            done
+            echo
+            echo "Проверено e2e-тестами в запуске [$GITHUB_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: gh release create "$TAG" --target "$GITHUB_SHA" --title "DEM $TAG" --notes-file notes.md
+
+  staging:
+    name: Staging
+    needs: [release]
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      ref: ${{ needs.release.outputs.tag }}
+    secrets: inherit
+
+  production:
+    name: Production
+    needs: [release, staging]
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production
+      ref: ${{ needs.release.outputs.tag }}
+    secrets: inherit
